@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 import AppKit
+import PelmetCore
 import YoungBarCore
 
 /// The menu bar's look on the desktop a screen is showing, from the window
@@ -123,6 +124,79 @@ enum MenuBarLook {
                 return display.contains(CGPoint(x: origin.x + extent.width / 2, y: origin.y + extent.height / 2))
             }
             return true
+        }
+    }
+
+    /// "Automatically hide and show the menu bar" is set to Always or On
+    /// Desktop Only: every bar is away outside full screen until the pointer
+    /// reaches the top edge.
+    static var settingHidesBar: Bool {
+        #if YOUNGBAR_TESTHOOKS
+        if ProcessInfo.processInfo.environment["YOUNGBAR_PRETEND_AUTOHIDE"] == "1" { return true }
+        #endif
+        return UserDefaults.standard.bool(forKey: "_HIHideMenuBar")
+    }
+
+    /// The app in front hides the bar for itself without a full-screen
+    /// desktop: a player's own ("legacy") full screen, a game, a slideshow.
+    /// An app in full screen proper doesn't show here (0 on macOS 27).
+    static var frontAppHidesBar: Bool {
+        !NSApp.currentSystemPresentationOptions.isDisjoint(with: [.autoHideMenuBar, .hideMenuBar])
+    }
+
+    /// Whether the window server lists a menu bar's window at the top of
+    /// `screen`. Outside full screen it is listed exactly while the bar is
+    /// there (sliding in and out, with more than half of it on the display);
+    /// in a full-screen desktop it is listed all along and says nothing.
+    static func barWindowIsListed(on screen: NSScreen) -> Bool {
+        guard let number = screen.displayID,
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else { return true }
+        let display = CGDisplayBounds(number)
+        let level = Int(CGWindowLevelForKey(.mainMenuWindow))
+        let own = ProcessInfo.processInfo.processIdentifier
+        return list.contains { info in
+            guard (info[kCGWindowLayer as String] as? Int) == level,
+                  (info[kCGWindowOwnerPID as String] as? Int32) != own,
+                  let dict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: dict) else { return false }
+            return bounds.width >= display.width * 0.9 && bounds.height <= 80
+                && bounds.midX >= display.minX && bounds.midX < display.maxX
+                && bounds.midY >= display.minY && bounds.minY < display.minY + bounds.height
+        }
+    }
+
+    private static var agent: AXUIElement?
+
+    /// What MenuBarAgent has at `point` (global, top-left origin), asked of
+    /// it alone: the app in front is not disturbed, and nothing floating
+    /// over the bar can answer instead. Where it has nothing it says "not
+    /// implemented" (measured), and that is its answer everywhere on a bar
+    /// that is away. Under a millisecond for Apple's own icons.
+    static func agentAnswer(at point: CGPoint) -> BarPresence.Answer {
+        #if YOUNGBAR_TESTHOOKS
+        if ProcessInfo.processInfo.environment["YOUNGBAR_PRETEND_SILENT_AGENT"] == "1" { return .unanswered }
+        #endif
+        if agent == nil {
+            guard let running = NSRunningApplication.runningApplications(withBundleIdentifier: PelmetBundle.agentID).first else {
+                return .unanswered
+            }
+            let element = AXUIElementCreateApplication(running.processIdentifier)
+            // Asked on the main thread, several times a second while a bar
+            // is away: a busy MenuBarAgent mustn't hold YoungBar up.
+            AXUIElementSetMessagingTimeout(element, 0.1)
+            agent = element
+        }
+        guard let agent else { return .unanswered }
+        var found: AXUIElement?
+        switch AXUIElementCopyElementAtPosition(agent, Float(point.x), Float(point.y), &found) {
+        case .success:
+            return found == nil ? .nothing : .item
+        case .notImplemented, .noValue:
+            return .nothing
+        default:
+            // Busy, restarted, or accessibility is off: looked up afresh next time.
+            self.agent = nil
+            return .unanswered
         }
     }
 

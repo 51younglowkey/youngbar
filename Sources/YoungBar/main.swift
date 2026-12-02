@@ -107,7 +107,9 @@ final class BarApp: NSObject, NSApplicationDelegate {
     /// One ••• per display's bar (`ControlPanel.swift`).
     var controlSlots: [CGDirectDisplayID: ControlSlot] = [:]
     var controlsIgnoreMouse = false
-    var fullScreenWatch: Timer?
+    /// Runs while some display's bar can be away (`syncBarActivity`).
+    var barWatch: Timer?
+    var presentationObservation: NSKeyValueObservation?
     /// The display the strip is open on; nil while it's closed.
     var anchorDisplayID: CGDirectDisplayID?
     /// The last walk: one copy of each item, and every display's copies of them.
@@ -389,6 +391,11 @@ final class BarApp: NSObject, NSApplicationDelegate {
             workspaceObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in self?.refreshSoon() }
             })
+        }
+        // An app that hides the menu bar for itself says so here, at once;
+        // the tick would notice a second later.
+        presentationObservation = NSApp.observe(\.currentSystemPresentationOptions) { [weak self] _, _ in
+            Task { @MainActor in self?.syncBarActivity() }
         }
         // Another desktop can mean another wallpaper, so another look for the bar.
         workspaceObservers.append(center.addObserver(

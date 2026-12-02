@@ -53,10 +53,32 @@ final class ControlSlot {
     var knownFrame: NSRect?
     var ownMoveUntil = Date.distantPast
     var hadIconToFollow = true
-    /// Away with the menu bar of an app in full screen (`syncBarActivity`).
+    /// Away with its menu bar: full screen, a bar that hides itself
+    /// (`syncBarActivity`).
     var tucked = false
-    /// What was last logged about full screen on this display.
-    var fullScreenNote: String?
+    /// What was last logged about this display's bar going away, and what
+    /// decides it (also in the diagnostics report).
+    var presenceNote: String?
+    /// Where MenuBarAgent is asked whether this bar is drawn (set with every
+    /// walk), the icons it has answered for, and its last word.
+    var presenceSpots: [BarPresence.Spot] = []
+    var provenSpots: Set<BarPresence.Proof> = []
+    var witness = BarPresence.Witness.unknown
+    var askedAt = Date.distantPast
+    var askNotBefore = Date.distantPast
+    var askOftenUntil = Date.distantPast
+    var unanswered = 0
+    var slowAnswers = 0
+    /// The bar could be away on the last look; a change asks afresh.
+    var barMayBeAway = false
+    /// The bar's window has been listed on this display, so "not listed"
+    /// means something here.
+    var sawBarWindow = false
+    var barWindowLookedAt = Date.distantPast
+    /// The front window's own word about full screen, kept for a second
+    /// while it is yes: asking it means asking the app in front.
+    var frontWindowFullScreen = false
+    var frontWindowAskedAt = Date.distantPast
 
     init(displayID: CGDirectDisplayID, panel: BarControlPanel, button: BarControlButton) {
         self.displayID = displayID
@@ -352,56 +374,151 @@ extension BarApp {
     /// macOS dims the bar of the display that isn't active, icons included.
     /// A ••• at full strength there would be the one bright thing on that bar.
     ///
-    /// And an app in full screen has no menu bar until the pointer reaches
-    /// the top edge: the ••• stayed, floating over the app (user reports,
-    /// 0.1.4 to 0.2.0). It is away with the bar there, and back while the
-    /// pointer is where the bar slides down, or while its strip is open.
+    /// And the ••• goes where its bar goes (`BarPresence`). A bar is away in
+    /// an app's full screen, with "Automatically hide and show the menu bar",
+    /// and while the app in front hides it for itself, until the pointer
+    /// reaches the top edge: the ••• stayed, floating over the app (user
+    /// reports, 0.1.4 to 0.2.3). It is away with the bar, back while the bar
+    /// is drawn, and there while its strip is open.
     func syncBarActivity() {
-        var anyFullScreen = false
+        var watching = false
         let pointer = NSEvent.mouseLocation
+        let settingHides = MenuBarLook.settingHidesBar
+        let autoHides = settingHides || MenuBarLook.frontAppHidesBar
+        let now = Date()
         for slot in controlSlots.values {
             let screen = screen(for: slot.displayID)
+            let active = controlSlots.count < 2 || (screen.flatMap { MenuBarLook.isActiveBar(on: $0) } ?? true)
             var tucked = false
-            // Watched while the desktop type says full screen, so the •••
-            // goes once the app's window has grown to fill the screen.
-            let fullScreenType = MenuBarLook.spaceType(on: screen) == 4
-            let fullScreen = fullScreenType && screen.map(MenuBarLook.hasFullScreenWindow) == true
-            if fullScreenType { anyFullScreen = true }
-            let note = !fullScreenType ? nil
-                : fullScreen ? "full screen: away with the bar"
-                : "full-screen desktop type, but the front window is not full screen: stays"
-            if note != slot.fullScreenNote {
-                if note != nil || slot.fullScreenNote != nil {
-                    flight.note("••• \(displayLabel(slot))\(note ?? "out of full screen")")
+            var note: String?
+            if let screen {
+                let fullScreen = MenuBarLook.spaceType(on: screen) == 4
+                let mayBeAway = fullScreen || autoHides
+                if mayBeAway { watching = true }
+                if mayBeAway != slot.barMayBeAway {
+                    slot.barMayBeAway = mayBeAway
+                    slot.askedAt = .distantPast
+                    slot.frontWindowAskedAt = .distantPast
                 }
-                slot.fullScreenNote = note
+                let height = menuBarHeight(of: screen)
+                let bar = NSRect(x: screen.frame.minX, y: screen.frame.maxY - height - 2,
+                                 width: screen.frame.width, height: height + 4)
+                askAgentIfDue(slot, on: screen, bar: bar, pointer: pointer, mayBeAway: mayBeAway, onActiveBar: active, at: now)
+                let verdict = BarPresence.verdict(
+                    fullScreenDesktop: fullScreen, autoHides: autoHides, witness: slot.witness,
+                    barWindowListed: {
+                        let listed = MenuBarLook.barWindowIsListed(on: screen)
+                        if listed { slot.sawBarWindow = true }
+                        // The setting takes every bar away. An app hiding the
+                        // bar may leave another display's alone: "not listed"
+                        // counts only where the window has been seen listed.
+                        return listed || settingHides || slot.sawBarWindow ? listed : nil
+                    },
+                    frontWindowFullScreen: { self.frontWindowIsFullScreen(slot, on: screen, at: now) },
+                    pointerInBar: NSMouseInRect(pointer, bar, false))
+                tucked = verdict.away && !(expanded && anchorSlot === slot)
+                if mayBeAway {
+                    let why = fullScreen ? "full screen" : settingHides ? "menu bar set to hide itself" : "the app in front hides the menu bar"
+                    switch verdict.basis {
+                    case .agent: note = "\(why): goes with the bar, by what MenuBarAgent has at its icons"
+                    case .barWindow: note = "\(why): goes with the bar, by the bar's window"
+                    case .frontWindow:
+                        note = slot.frontWindowFullScreen ? "\(why): goes with the bar, by the front window and the pointer"
+                            : "full-screen desktop type, but the front window is not full screen: stays"
+                    case nil: break
+                    }
+                }
             }
-            if let screen, fullScreen {
-                let bar = NSRect(x: screen.frame.minX, y: screen.frame.maxY - menuBarHeight(of: screen) - 2,
-                                 width: screen.frame.width, height: menuBarHeight(of: screen) + 4)
-                tucked = !NSMouseInRect(pointer, bar, false) && !(expanded && anchorSlot === slot)
+            if note != slot.presenceNote {
+                flight.note("••• \(displayLabel(slot))\(note ?? "bar stays again")")
+                slot.presenceNote = note
             }
             if tucked != slot.tucked {
                 slot.tucked = tucked
                 slot.panel.ignoresMouseEvents = controlsIgnoreMouse || tucked
             }
-            let active = controlSlots.count < 2 || (screen.flatMap { MenuBarLook.isActiveBar(on: $0) } ?? true)
             let alpha: CGFloat = tucked ? 0 : active ? 1 : Self.inactiveBarAlpha
             if slot.panel.alphaValue != alpha { slot.panel.alphaValue = alpha }
         }
-        // Nothing announces the pointer reaching the top edge: looked at five
-        // times a second, and only while some display shows a full-screen app.
-        if anyFullScreen, fullScreenWatch == nil {
+        // Nothing announces a bar sliding down: looked at five times a
+        // second, and only while some display's bar can be away.
+        if watching, barWatch == nil {
             let watch = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.syncBarActivity() }
             }
             watch.tolerance = 0.05
             RunLoop.main.add(watch, forMode: .common)
-            fullScreenWatch = watch
-        } else if !anyFullScreen, let watch = fullScreenWatch {
+            barWatch = watch
+        } else if !watching, let watch = barWatch {
             watch.invalidate()
-            fullScreenWatch = nil
+            barWatch = nil
         }
+    }
+
+    /// Asks MenuBarAgent about this bar when it is time to: at every look
+    /// while the bar can be away, except once it is away with the pointer
+    /// nowhere near the top (nor there two seconds ago: the bar leaves a
+    /// moment after the pointer). Then twice a second, for a bar the keyboard
+    /// brings down or an app leaving full screen brings back. While no bar
+    /// can be away it is only asked until it has answered for these icons
+    /// once, which is what lets a later "nothing" count
+    /// (`BarPresence.witness`).
+    private func askAgentIfDue(_ slot: ControlSlot, on screen: NSScreen, bar: NSRect, pointer: NSPoint,
+                               mayBeAway: Bool, onActiveBar: Bool, at now: Date) {
+        let nearTop = NSRect(x: bar.minX, y: bar.minY - 120, width: bar.width, height: bar.height + 120)
+        if NSMouseInRect(pointer, nearTop, false) { slot.askOftenUntil = now.addingTimeInterval(2) }
+        let interval: TimeInterval
+        if mayBeAway {
+            interval = slot.witness == .nothing && now >= slot.askOftenUntil ? 0.5 : 0
+        } else {
+            // The bar is surely there now: its window should be listed.
+            if !slot.sawBarWindow, now.timeIntervalSince(slot.barWindowLookedAt) >= 4 {
+                slot.barWindowLookedAt = now
+                slot.sawBarWindow = MenuBarLook.barWindowIsListed(on: screen)
+            }
+            let proven = slot.presenceSpots.contains {
+                slot.provenSpots.contains(BarPresence.Proof(key: $0.key, onActiveBar: onActiveBar))
+            }
+            guard !proven else { return }
+            interval = 4
+        }
+        guard now.timeIntervalSince(slot.askedAt) >= interval - 0.05, now >= slot.askNotBefore else { return }
+        slot.askedAt = now
+        var slowest: TimeInterval = 0
+        let witness = BarPresence.witness(spots: slot.presenceSpots, onActiveBar: onActiveBar,
+                                          proven: &slot.provenSpots) { point in
+            let start = Date()
+            defer { slowest = max(slowest, Date().timeIntervalSince(start)) }
+            return MenuBarLook.agentAnswer(at: point)
+        }
+        if witness == .unanswered {
+            // A busy moment keeps the last word; three in a row, and it has
+            // none: each one held the main thread for a tenth of a second.
+            slot.unanswered += 1
+            if slot.unanswered >= 3 {
+                slot.witness = .unknown
+                slot.askNotBefore = now.addingTimeInterval(1)
+            }
+            return
+        }
+        slot.unanswered = 0
+        slot.witness = witness
+        // Another app's icon costs MenuBarAgent 20–30 ms a time where Apple's
+        // own cost under one: asked that much less often. Not for one slow
+        // answer: it is slow for a moment while a bar slides, and waiting
+        // then left the ••• half a second behind its bar.
+        slot.slowAnswers = slowest > 0.008 ? slot.slowAnswers + 1 : 0
+        slot.askNotBefore = slot.slowAnswers >= 3 ? now.addingTimeInterval(slowest * 25) : now
+    }
+
+    /// The older sign of full screen, for a bar MenuBarAgent can't speak for.
+    /// Asked of the app in front, so a yes is kept for a second.
+    private func frontWindowIsFullScreen(_ slot: ControlSlot, on screen: NSScreen, at now: Date) -> Bool {
+        if !slot.frontWindowFullScreen || now.timeIntervalSince(slot.frontWindowAskedAt) >= 1 {
+            slot.frontWindowFullScreen = MenuBarLook.hasFullScreenWindow(on: screen)
+            slot.frontWindowAskedAt = now
+        }
+        return slot.frontWindowFullScreen
     }
 
     /// The menu bar's height on `screen` (taller on a notched built-in).
@@ -495,7 +612,12 @@ extension BarApp {
         guard let screen = screen(for: slot.displayID) else { return }
         let panel = slot.panel
         let display = barDisplay(for: screen)
-        let spot = ControlLayout.spot(icons: barIcons(snapshot, on: display), on: display,
+        let icons = barIcons(snapshot, on: display)
+        slot.presenceSpots = BarPresence.spots(icons: icons, on: display) { key in
+            let id = catalog[key]?.id ?? ItemID(rawValue: key)
+            return MenuBarPolicy.systemItem(for: id) != nil || id.bundleID?.hasPrefix("com.apple.") == true
+        }
+        let spot = ControlLayout.spot(icons: icons, on: display,
                                       current: globalRect(panel.frame), width: controlWidth)
         let label = displayLabel(slot)
         var reason = "\(label)no icon to follow on this bar"

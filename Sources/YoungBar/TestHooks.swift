@@ -71,6 +71,9 @@ extension BarApp {
         if let seconds = Double(ProcessInfo.processInfo.environment["YOUNGBAR_BARLOOKTEST"] ?? "") {
             await runBarLookTest(seconds: seconds)
         }
+        if ProcessInfo.processInfo.environment["YOUNGBAR_BARHIDETEST"] == "1" {
+            await runBarHideTest()
+        }
         if let bundle = ProcessInfo.processInfo.environment["YOUNGBAR_LAUNCHTEST"], !bundle.isEmpty {
             await runLaunchTest(bundle: bundle)
         }
@@ -2096,6 +2099,162 @@ extension BarApp {
         result["controlIgnoresSetting"] = Set(steps.compactMap { $0["control"] as? String }).count == 1
         result["restored"] = options[.appearanceMode] == original
         result["passed"] = passed && (result["controlIgnoresSetting"] as? Bool == true)
+    }
+
+    /// Opt-in (`YOUNGBAR_BARHIDETEST=1`): the ••• leaves and comes back with
+    /// its menu bar. YoungBar first hides the bar for itself the way a
+    /// player's own full screen does (a window over the display, the bar set
+    /// to hide itself: what "Automatically hide and show the menu bar" does
+    /// to every app), then puts a window of its own in full screen. In each
+    /// the real pointer goes to the middle, to the top edge and away again.
+    /// Whether the bar is drawn is read apart from what the ••• goes by: who
+    /// owns what a system-wide lookup finds where the clock is. Passes when
+    /// the bar really left and came back and the ••• was with it each time.
+    ///
+    /// For about twenty seconds YoungBar is an ordinary app with a Dock icon
+    /// (a menu-bar-only app has no bar to hide), covers the screen and moves
+    /// the pointer; then all of that is put back.
+    /// `YOUNGBAR_PRETEND_SILENT_AGENT=1` runs the first part on the older
+    /// sign alone (the bar's window). Not the second: the older sign of full
+    /// screen never counts a window of YoungBar's own.
+    func runBarHideTest() async {
+        var result: [String: Any] = ["at": ISO8601DateFormatter().string(from: Date())]
+        defer { writeJSON(result, name: "barhidetest.json") }
+        func settle(_ ms: Int) async { try? await Task.sleep(for: .milliseconds(ms)) }
+        for _ in 0..<60 where anchorSlot?.panel.isVisible != true || lastSnapshot == nil { await settle(250) }
+        guard let slot = anchorSlot, let screen = screen(for: slot.displayID) else {
+            result["error"] = "no ••• to watch"
+            return
+        }
+        // Time for MenuBarAgent to have answered once for this bar's icons.
+        for _ in 0..<24 where slot.provenSpots.isEmpty { await settle(250) }
+        result["askedAt"] = slot.presenceSpots.map { "\(name(for: $0.key)) x\(Int($0.point.x)) y\(Int($0.point.y))" }
+        result["answeredBefore"] = !slot.provenSpots.isEmpty
+        guard let clock = slot.presenceSpots.first?.point else {
+            result["error"] = "no icon on this bar to tell by"
+            return
+        }
+        let home = CGEvent(source: nil)?.location
+        let top = CGDisplayBounds(slot.displayID)
+        let middle = CGPoint(x: top.midX, y: top.midY)
+        let edge = CGPoint(x: top.midX, y: top.minY)
+        func barIsDrawn() -> Bool {
+            let owner = elementInfo(at: clock).pid.flatMap { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
+            return owner == PelmetBundle.agentID
+        }
+        /// Ordinary mouse-moved events, in steps: the bar comes down for a
+        /// pointer pushed against the top edge, not for one that appears there.
+        func glide(to target: CGPoint) async {
+            let from = CGEvent(source: nil)?.location ?? target
+            let source = CGEventSource(stateID: .hidSystemState)
+            for step in 1...32 {
+                let t = min(1, CGFloat(step) / 24)
+                let point = CGPoint(x: from.x + (target.x - from.x) * t, y: from.y + (target.y - from.y) * t)
+                CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)?
+                    .post(tap: .cghidEventTap)
+                await settle(14)
+            }
+        }
+        /// Seconds until `done`, nil if it never came.
+        func seconds(within limit: Double, until done: () -> Bool) async -> Double? {
+            let start = Date()
+            while Date().timeIntervalSince(start) < limit {
+                if done() { return (Date().timeIntervalSince(start) * 100).rounded() / 100 }
+                await settle(40)
+            }
+            return nil
+        }
+        func shown() -> Bool { slot.panel.alphaValue > 0.99 }
+        func away() -> Bool { slot.panel.alphaValue < 0.01 }
+        /// Middle, top edge, middle. Each time: did the bar do it, and how
+        /// long after did the •••.
+        func walk() async -> [String: Any] {
+            var step: [String: Any] = [:]
+            await glide(to: middle)
+            step["barLeft"] = await seconds(within: 4) { !barIsDrawn() } ?? "never"
+            step["awayWithBar"] = await seconds(within: 2, until: away) ?? "never"
+            step["decidedBy"] = slot.presenceNote ?? "nothing"
+            step["ignoresClicks"] = slot.panel.ignoresMouseEvents
+            await glide(to: edge)
+            step["barCameDown"] = await seconds(within: 3, until: barIsDrawn) ?? "never"
+            step["backWithBar"] = await seconds(within: 2, until: shown) ?? "never"
+            await settle(600)
+            await glide(to: middle)
+            step["barLeftAgain"] = await seconds(within: 4) { !barIsDrawn() } ?? "never"
+            step["awayAgain"] = await seconds(within: 2, until: away) ?? "never"
+            return step
+        }
+        func verdict(_ step: [String: Any]) -> Bool? {
+            // The bar never left or never came down: nothing to follow.
+            guard ["barLeft", "barCameDown", "barLeftAgain"].allSatisfy({ step[$0] is Double }) else { return nil }
+            return ["awayWithBar", "backWithBar", "awayAgain", "backAfter"].allSatisfy { step[$0] is Double }
+        }
+
+        NSApp.setActivationPolicy(.regular)
+        defer {
+            NSApp.setActivationPolicy(.accessory)
+            if let home { CGWarpMouseCursorPosition(home) }
+        }
+        await settle(400)
+
+        // 1. The app in front hides the bar for itself.
+        let cover = NSWindow(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        cover.backgroundColor = NSColor(calibratedWhite: 0.2, alpha: 1)
+        cover.isReleasedWhenClosed = false
+        cover.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        await settle(300)
+        NSApp.presentationOptions = [.autoHideMenuBar, .autoHideDock]
+        await settle(500)
+        result["frontAppHidesBar"] = MenuBarLook.frontAppHidesBar
+        var hiding = await walk()
+        NSApp.presentationOptions = []
+        cover.orderOut(nil)
+        hiding["backAfter"] = await seconds(within: 4, until: shown) ?? "never"
+        result["appHidesBar"] = hiding
+
+        if ProcessInfo.processInfo.environment["YOUNGBAR_PRETEND_SILENT_AGENT"] == "1" {
+            result["fullScreen"] = ["skipped": "the older sign of full screen doesn't count YoungBar's own window"]
+            result["alphaAtEnd"] = Double(slot.panel.alphaValue)
+            if let first = verdict(hiding) { result["passed"] = first } else {
+                result["inconclusive"] = "the menu bar didn't leave and come back"
+            }
+            return
+        }
+
+        // 2. An app in full screen.
+        let window = NSWindow(contentRect: NSRect(x: screen.frame.midX - 400, y: screen.frame.midY - 250, width: 800, height: 500),
+                              styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        window.title = "YoungBar full-screen check"
+        window.collectionBehavior = [.fullScreenPrimary]
+        window.isReleasedWhenClosed = false
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        await settle(400)
+        window.toggleFullScreen(nil)
+        for _ in 0..<40 where MenuBarLook.spaceType(on: screen) != 4 { await settle(150) }
+        var full: [String: Any] = [:]
+        if MenuBarLook.spaceType(on: screen) == 4 {
+            await settle(600)
+            full = await walk()
+            window.toggleFullScreen(nil)
+            for _ in 0..<40 where MenuBarLook.spaceType(on: screen) == 4 { await settle(150) }
+            full["backAfter"] = await seconds(within: 4, until: shown) ?? "never"
+            result["fullScreen"] = full
+        } else {
+            full["error"] = "YoungBar's own window didn't get a full-screen desktop"
+            result["fullScreen"] = full
+        }
+        window.orderOut(nil)
+        await settle(300)
+        result["alphaAtEnd"] = Double(slot.panel.alphaValue)
+        // A verdict only when the bar itself did its part in both.
+        if let first = verdict(hiding), let second = verdict(full) {
+            result["passed"] = first && second
+        } else {
+            result["inconclusive"] = "the menu bar didn't leave and come back in "
+                + (verdict(hiding) == nil ? "the first part" : "full screen")
+        }
     }
 
     /// Opt-in (`YOUNGBAR_BARLOOKTEST=<seconds>`): records every change in what

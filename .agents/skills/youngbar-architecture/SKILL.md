@@ -52,4 +52,5 @@ Vendor/
 
 - 收纳条显示**应用图标**（系统项用 SF Symbol），打开时不临时 reveal 任何东西。截图方案（缓存菜单栏像素、显示拍摄时间、AX 实时文字）试过并被用户否决：分辨率低、发糊；会变的数值应该留在菜单栏常显区。
 - 点收纳条里的第三方项：对隐藏状态下的 AXMenuBarItem 直接 AXPress（不 reveal、不动鼠标、••• 不漂移）；系统项没有 AXPress，才 reveal + 点击，点击时隐藏光标。
+- **AXPress 返回成功不等于打开了**（2026-12-11，小红书反馈）：哔哩哔哩的状态项对 AXPress 回 0、什么都不做，只有真实点击才开窗口。所以原地按之后 1 秒内要看到结果（应用的窗口集合变了、它到前台、按下被菜单挡住 ≥0.3 秒、系统焦点到了它的进程；状态项的菜单不一定出现在 CGWindowList 里，所以焦点那条不能省），没有就走 `revealAndClick`，并把应用记进 `pressIgnoredBundles`（只在内存，本次运行有效）。查「点了没反应」先看 `events.log` 里的 `pressed in place` / `showed nothing` 行；外部可以用 `AXUIElementPerformAction` 直接按那个应用 `AXExtrasMenuBar` 的子项来验证。
 - 日期与控制中心位置由 macOS 固定，不能拖；**可以隐藏**。

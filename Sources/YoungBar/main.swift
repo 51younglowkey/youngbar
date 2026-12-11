@@ -175,6 +175,10 @@ final class BarApp: NSObject, NSApplicationDelegate {
     /// The strip's own synthetic click on the revealed item is not a click
     /// outside the strip.
     var ignoreOutsideUntil: Date?
+    /// Apps whose status item took AXPress without doing anything (bilibili:
+    /// "success", no window, no menu). For the rest of this run they are
+    /// revealed and clicked like system items.
+    var pressIgnoredBundles: Set<String> = []
     /// Set by `YOUNGBAR_SETTINGS_PREVIEW`: only the settings window runs.
     var previewOnly = false
     lazy var customIconImage: NSImage? = NSImage(contentsOf: customControlIconURL)

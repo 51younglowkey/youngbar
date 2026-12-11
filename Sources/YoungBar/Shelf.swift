@@ -430,30 +430,71 @@ extension BarApp {
         // A covered item's menu opens under its slot, just below the notch:
         // still on screen, so it is pressed in place too.
         // One macOS keeps off the bar can't be revealed: pressed in place
-        // wherever its slot is.
-        if let element = pressableElement(for: key, item: item, pid: owner),
-           fixedKeys.contains(key) || unlistedKeys.contains(key) || outsideKeys().contains(key)
-            || pressOpensNearStrip(key)
+        // wherever its slot is, whatever comes of it.
+        let pressOnly = fixedKeys.contains(key) || unlistedKeys.contains(key) || outsideKeys().contains(key)
+        let ignoresPress = item.id.bundleID.map { pressIgnoredBundles.contains($0) } ?? false
+        if !ignoresPress || pressOnly,
+           let element = pressableElement(for: key, item: item, pid: owner),
+           pressOnly || pressOpensNearStrip(key)
             || (overflowKeys.contains(key) && slotIsOnStripDisplay(key)) {
             // Third-party items take AXPress while still concealed: no
             // reveal (so nothing on the bar shifts), no pointer movement.
             // The press can block until a menu closes, so it runs off the
             // main actor with a short timeout.
             nonisolated(unsafe) let target = element
-            Task.detached { _ = AXUIElementPerformAction(target, kAXPressAction as CFString) }
+            let pressing = PressWatch()
+            let wasFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == owner
+            let hadFocus = focusIsIn(owner)
+            Task.detached {
+                let result = AXUIElementPerformAction(target, kAXPressAction as CFString)
+                pressing.finish(result)
+            }
             Task {
-                for delay in [350, 600] {
-                    try? await Task.sleep(for: .milliseconds(delay))
-                    tuckShelf(below: owner, excluding: ownerWindows)
+                // Some apps answer AXPress with "success" and do nothing
+                // (bilibili: only a real click opens its window). Wait for a
+                // sign the press landed — a window or menu of the owner
+                // appearing or going, the owner coming to the front, or the
+                // press still held by an open menu — and otherwise reveal
+                // and click it like a system item.
+                var landed = false
+                for _ in 0..<10 {
+                    try? await Task.sleep(for: .milliseconds(100))
+                    if windowNumbers(of: owner) != ownerWindows
+                        || (!wasFront && NSWorkspace.shared.frontmostApplication?.processIdentifier == owner)
+                        || pressing.heldFor(atLeast: 0.3)
+                        || (!hadFocus && focusIsIn(owner)) {
+                        landed = true
+                        break
+                    }
+                }
+                let result = pressing.result
+                if landed {
+                    flight.note("\(name(for: key)): pressed in place")
+                    for delay in [250, 600] {
+                        try? await Task.sleep(for: .milliseconds(delay))
+                        tuckShelf(below: owner, excluding: ownerWindows)
+                    }
+                } else if pressOnly || !expanded {
+                    flight.note("\(name(for: key)): press in place showed nothing (AX \(result.map { String($0.rawValue) } ?? "pending"))")
+                } else {
+                    if let bundle = item.id.bundleID { pressIgnoredBundles.insert(bundle) }
+                    flight.note("\(name(for: key)): press in place showed nothing (AX \(result.map { String($0.rawValue) } ?? "pending")); clicking it instead")
+                    revealAndClick(key: key, item: item)
                 }
             }
             return
         }
+        revealAndClick(key: key, item: item)
+    }
+
+    /// System items (Wi-Fi, battery…) have no press action, and some apps
+    /// ignore it: reveal the item and click it, as iBar did, with the pointer
+    /// hidden so it doesn't jump.
+    func revealAndClick(key: String, item: ObservedItem) {
+        guard !busy else { return }
         // Our own click below is not a click outside the strip. (A press in
         // place clicks nothing, so a quick pick from its menu still closes it.)
         ignoreOutsideUntil = Date().addingTimeInterval(2)
-        // System items (Wi-Fi, battery…) have no press action: reveal and
-        // click, as iBar did, with the pointer hidden so it doesn't jump.
         busy = true
         Task {
             defer { busy = false }
@@ -509,6 +550,20 @@ extension BarApp {
             }
             renderWindow()
         }
+    }
+
+    /// An open status-item menu takes accessibility focus in its app; it is
+    /// not always listed as a window.
+    func focusIsIn(_ pid: pid_t) -> Bool {
+        guard pid > 0 else { return false }
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, 0.2)
+        var focused: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
+              let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return false }
+        var focusedPID: pid_t = 0
+        AXUIElementGetPid(focused as! AXUIElement, &focusedPID)
+        return focusedPID == pid
     }
 
     /// The owning app's own status-item element when it can be pressed in
@@ -628,5 +683,29 @@ extension BarApp {
             flight.note("click outside the strip at x\(Int(location.x)) y\(Int(location.y))")
             closeShelf()
         }
+    }
+}
+
+/// One AXPress running off the main actor: when it returned, and with what.
+/// A press that opens a menu is held until the menu closes (or the messaging
+/// timeout gives up on it), so a long press is itself a sign it landed.
+final class PressWatch: @unchecked Sendable {
+    private let lock = NSLock()
+    private let started = Date()
+    private var finished: (AXError, TimeInterval)?
+
+    func finish(_ result: AXError) {
+        lock.lock(); defer { lock.unlock() }
+        finished = (result, Date().timeIntervalSince(started))
+    }
+
+    var result: AXError? {
+        lock.lock(); defer { lock.unlock() }
+        return finished?.0
+    }
+
+    func heldFor(atLeast seconds: TimeInterval) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return (finished?.1 ?? Date().timeIntervalSince(started)) >= seconds
     }
 }
